@@ -35,6 +35,13 @@ test:
 test-short:
 	$(GO) test -race -short ./...
 
+## compare: run 1000 rps serving-only vs serving + opportunistic, and plot it.
+.PHONY: compare
+compare:
+	@mkdir -p results
+	SIM_TIMELINE_DIR=results $(GO) test -race -count=1 -v -run TestOpportunisticHarvestsIdleCapacityAtPeakRPS ./internal/sim/ | grep -v '^=== '
+	@command -v python3 >/dev/null 2>&1 && python3 docs/plot_timeline.py results docs/images/utilisation.png && echo "wrote docs/images/utilisation.png" || echo "python3 with matplotlib not found, skipping the chart"
+
 ## cover: test and write a coverage report.
 .PHONY: cover
 cover:

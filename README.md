@@ -49,6 +49,38 @@ specifies. Peak concurrency landing near 500 is a useful independent check:
 Little's Law predicts exactly 500 from 1000 requests per second at a 500 ms
 mean lifetime.
 
+## Spare capacity, put to work
+
+Never dropping a request means paying for headroom: in the run above, 30.7% of
+host time ran nothing. v2 adds an **opportunistic** priority class that fills
+those idle slots with preemptible work, such as batch pipelines, model
+training and offline experiments, without costing serving anything:
+
+```
+                             serving only   serving + opportunistic
+serving placed                16172/16172            16172/16172
+host-seconds                       1644.5                 1637.8
+idle host time                      30.7%                   2.2%
+slot utilisation                    60.8%                  95.3%
+serving p99 wait                    442ms                  442ms
+opportunistic work done                 0            4744 slot-s
+```
+
+![Slot occupancy, serving only vs with the opportunistic tier](docs/images/utilisation.png)
+
+- **Serving always wins.** With no free slot, a serving request evicts an
+  opportunistic microVM in the same scheduler step instead of waiting.
+- **Opportunistic work only takes spare capacity**, beyond a reserve of free
+  slots that keeps preemption rare.
+- **The autoscaler only counts serving**, so the fleet never grows for
+  opportunistic work, and draining hosts evict it immediately.
+- **Jobs checkpoint**, so an eviction loses at most one interval of work (3.2%
+  of harvested time in this run) and the job resumes from its checkpoint.
+- **Per-team quotas** stop one backlog from taking the whole fleet.
+
+`make compare` reproduces it. Design and trade-offs are in
+[docs/decisions/0008](docs/decisions/0008-priority-and-preemption.md).
+
 ## Two assumptions, stated up front
 
 The assignment leaves two things open that have to be closed before anything can
@@ -167,6 +199,7 @@ Everything else:
 make test          # unit tests with the race detector
 make demo          # kind cluster, Karpenter, the app, and the full 1000 rps run
 make bench         # scheduler and arrival-process hot paths
+make compare       # serving-only vs serving + opportunistic at 1000 rps
 make guest         # build the QEMU guest kernel for the real-microVM demo
 ```
 
@@ -178,8 +211,9 @@ The full 1000 rps proof runs in CI on every push. It is skipped only under
 ```
 cmd/{placement-api,vmhostd,loadgen}   binaries
 internal/
-  scheduler/    best-fit placement, pure, 94% covered
+  scheduler/    best-fit placement and preemption, pure, 94% covered
   placement/    admission queue, the never-drop guarantee
+  opportunistic/ preemptible jobs on spare capacity: checkpoints, quotas
   autoscale/    the replica-count policy, 100% covered
   loadgen/      arrival process, non-homogeneous Poisson
   hypervisor/   interface + fake + qemu

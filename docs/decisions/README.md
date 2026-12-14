@@ -13,3 +13,4 @@ that was not really examined.
 | [0005](0005-self-registration.md) | vmhost agents self-register rather than being discovered by an informer |
 | [0006](0006-open-loop-load.md) | Open-loop load generation |
 | [0007](0007-queue-not-reject.md) | The admission queue waits instead of returning 503 |
+| [0008](0008-priority-and-preemption.md) | Spare capacity runs preemptible work, and serving always wins |

@@ -13,6 +13,7 @@ import (
 
 	"github.com/pranav-gupta1/microvm-placement/internal/autoscale"
 	"github.com/pranav-gupta1/microvm-placement/internal/loadgen"
+	"github.com/pranav-gupta1/microvm-placement/internal/opportunistic"
 	"github.com/pranav-gupta1/microvm-placement/internal/placement"
 	"github.com/pranav-gupta1/microvm-placement/internal/scheduler"
 )
@@ -27,6 +28,21 @@ type Config struct {
 	SampleInterval  time.Duration
 	Autoscale       autoscale.Config
 	Placement       placement.Config
+
+	// Opportunistic, when set, runs a backlog of preemptible jobs on whatever
+	// capacity serving is not using. Nil reproduces the serving-only system.
+	Opportunistic *OpportunisticConfig
+}
+
+// OpportunisticConfig describes the preemptible workload for a run.
+type OpportunisticConfig struct {
+	Harvester opportunistic.Config
+	// JobsPerTeam jobs are queued for each team at the start of the run, each
+	// needing an exponentially distributed amount of work with mean MeanWork.
+	// Size the backlog so it never runs dry: the point is to measure how much
+	// spare capacity can be used, not how fast a small queue empties.
+	JobsPerTeam int
+	MeanWork    time.Duration
 }
 
 // Validate reports whether the configuration is usable.
@@ -46,6 +62,14 @@ func (c Config) Validate() error {
 	if c.SampleInterval <= 0 {
 		return fmt.Errorf("sim: SampleInterval must be positive, got %s", c.SampleInterval)
 	}
+	if o := c.Opportunistic; o != nil {
+		if o.JobsPerTeam < 1 {
+			return fmt.Errorf("sim: Opportunistic.JobsPerTeam must be positive, got %d", o.JobsPerTeam)
+		}
+		if o.MeanWork <= 0 {
+			return fmt.Errorf("sim: Opportunistic.MeanWork must be positive, got %s", o.MeanWork)
+		}
+	}
 	return c.Autoscale.Validate()
 }
 
@@ -63,6 +87,12 @@ type Snapshot struct {
 	Utilisation   float64
 	QueueDepth    int
 	Dropped       uint64
+
+	ServingVMs        int
+	OpportunisticVMs  int
+	SlotsTotal        int
+	ServingUsed       int
+	OpportunisticUsed int
 }
 
 // Result summarises a completed run.
@@ -81,6 +111,31 @@ type Result struct {
 	WaitP99         time.Duration
 	WaitMax         time.Duration
 	Timeline        []Snapshot
+
+	// SlotSeconds is ready-slot capacity integrated over the run, split by
+	// what occupied it.
+	SlotSeconds              float64
+	ServingSlotSeconds       float64
+	OpportunisticSlotSeconds float64
+
+	// Opportunistic is the harvester's report, nil for a serving-only run.
+	Opportunistic *opportunistic.Stats
+}
+
+// ServingUtilisation is the share of slot time that ran serving work.
+func (r Result) ServingUtilisation() float64 {
+	if r.SlotSeconds == 0 {
+		return 0
+	}
+	return r.ServingSlotSeconds / r.SlotSeconds
+}
+
+// TotalUtilisation is the share of slot time that ran anything at all.
+func (r Result) TotalUtilisation() float64 {
+	if r.SlotSeconds == 0 {
+		return 0
+	}
+	return (r.ServingSlotSeconds + r.OpportunisticSlotSeconds) / r.SlotSeconds
 }
 
 // PlacementRate is the fraction of offered requests that were placed.
@@ -136,7 +191,39 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		fleet:  f,
 		rng:    rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x5deece66d)),
 	}
+
+	if cfg.Opportunistic != nil {
+		h, err := opportunistic.New(sched, cfg.Opportunistic.Harvester)
+		if err != nil {
+			return Result{}, err
+		}
+		sched.SetPreemptHandler(h.OnPreempt)
+		if err := submitBacklog(h, *cfg.Opportunistic, cfg.Seed); err != nil {
+			return Result{}, err
+		}
+		h.Start(runCtx)
+		defer h.Stop()
+		r.harvester = h
+	}
 	return r.run(runCtx)
+}
+
+// submitBacklog queues the preemptible workload, interleaved across teams.
+func submitBacklog(h *opportunistic.Harvester, cfg OpportunisticConfig, seed uint64) error {
+	rng := rand.New(rand.NewPCG(seed^0x9e3779b97f4a7c15, seed))
+	for i := 0; i < cfg.JobsPerTeam; i++ {
+		for _, team := range cfg.Harvester.Teams {
+			work := time.Duration(rng.ExpFloat64() * float64(cfg.MeanWork))
+			if work < time.Millisecond {
+				work = time.Millisecond
+			}
+			job := opportunistic.Job{ID: fmt.Sprintf("%s-%d", team.Name, i), Team: team.Name, Work: work}
+			if err := h.Submit(job); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // runner owns the state of one run.
@@ -146,6 +233,8 @@ type runner struct {
 	sched  *scheduler.Scheduler
 	scaler *autoscale.Autoscaler
 	fleet  *fleet
+
+	harvester *opportunistic.Harvester
 
 	rngMu sync.Mutex
 	rng   *rand.Rand
@@ -214,7 +303,13 @@ func (r *runner) run(ctx context.Context) (Result, error) {
 
 	stopSampling()
 
-	return r.finish(ctx, start, samplerDone), nil
+	res := r.finish(ctx, start, samplerDone)
+	if r.harvester != nil {
+		r.harvester.Stop()
+		st := r.harvester.Stats()
+		res.Opportunistic = &st
+	}
+	return res, nil
 }
 
 // issue performs one placement and schedules its release.
@@ -229,7 +324,7 @@ func (r *runner) issue(ctx context.Context, vmID string) {
 	r.waits = append(r.waits, res.Wait)
 	r.waitsMu.Unlock()
 
-	if inflight := int64(r.sched.Stats().InflightVMs); inflight > r.peakInflight.Load() {
+	if inflight := int64(r.sched.Stats().ServingVMs); inflight > r.peakInflight.Load() {
 		r.peakInflight.Store(inflight)
 	}
 
@@ -262,11 +357,13 @@ func (r *runner) step(ctx context.Context, start, now time.Time) Snapshot {
 	arrivals := r.arrivals.Swap(0)
 	rate := float64(arrivals) / r.cfg.SampleInterval.Seconds()
 
+	// The autoscaler sees serving demand only. Opportunistic work rides on
+	// whatever serving provisions and is never a reason to add a host.
 	stats := r.sched.Stats()
 	decision := r.scaler.Decide(autoscale.Sample{
 		At:          now,
 		ArrivalRate: rate,
-		InflightVMs: stats.InflightVMs,
+		InflightVMs: stats.ServingVMs,
 	})
 	r.fleet.reconcile(ctx, decision.Replicas)
 
@@ -284,6 +381,12 @@ func (r *runner) step(ctx context.Context, start, now time.Time) Snapshot {
 		Utilisation:   after.Utilisation(),
 		QueueDepth:    svcStats.CurrentQueueLen,
 		Dropped:       svcStats.Dropped(),
+
+		ServingVMs:        after.ServingVMs,
+		OpportunisticVMs:  after.OpportunisticVMs,
+		SlotsTotal:        after.Capacity,
+		ServingUsed:       after.ServingUsed,
+		OpportunisticUsed: after.OpportunisticUsed,
 	}
 }
 
@@ -314,8 +417,12 @@ func (r *runner) finish(ctx context.Context, start time.Time, samplerDone <-chan
 		if s.ReadyHosts > res.PeakHosts {
 			res.PeakHosts = s.ReadyHosts
 		}
-		res.HostSeconds += float64(s.ReadyHosts) * r.cfg.SampleInterval.Seconds()
-		res.IdleHostSeconds += float64(s.IdleHosts) * r.cfg.SampleInterval.Seconds()
+		dt := r.cfg.SampleInterval.Seconds()
+		res.HostSeconds += float64(s.ReadyHosts) * dt
+		res.IdleHostSeconds += float64(s.IdleHosts) * dt
+		res.SlotSeconds += float64(s.SlotsTotal) * dt
+		res.ServingSlotSeconds += float64(s.ServingUsed) * dt
+		res.OpportunisticSlotSeconds += float64(s.OpportunisticUsed) * dt
 	}
 
 	r.waitsMu.Lock()

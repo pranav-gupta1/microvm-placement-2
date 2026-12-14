@@ -213,10 +213,67 @@ registration failed with 400. The retry-rather-than-crashloop design meant the
 agents sat waiting politely instead of falling over, which is the behaviour we
 wanted but did make the failure quiet.
 
+## 8. Spare capacity put to work
+
+`make compare`. The section 1 run, twice on the same seed: once serving-only,
+once with a backlog of preemptible jobs from three teams running on whatever
+serving leaves free. Design in
+[decision 0008](decisions/0008-priority-and-preemption.md).
+
+![Slot occupancy, serving only vs with the opportunistic tier](images/utilisation.png)
+
+```
+                             serving only   serving + opportunistic
+serving placed                16172/16172            16172/16172
+host-seconds                       1644.5                 1637.8
+idle host time                      30.7%                   2.2%
+slot utilisation                    60.8%                  95.3%
+serving p99 wait                    442ms                  442ms
+opportunistic work done                 0            4744 slot-s
+```
+
+The opportunistic side of the same run:
+
+```
+jobs completed     2327
+useful work        4744.2 slot-seconds
+lost work          158.1 slot-seconds (3.23% of harvested)
+preemptions        1383  (for serving 306, for drain 1077)
+ads-batch-pipelines   completed   754  peak slots  150
+ads-experiments       completed   408  peak slots   60   (quota 60)
+ads-model-training    completed  1165  peak slots  243
+```
+
+**Serving did not notice.** Every request was placed, nothing was dropped, and
+the p99 admission wait is the same to the millisecond. The fleet is the same
+size, because the autoscaler only counts serving microVMs.
+
+**Idle host time fell from 30.7% to 2.2%.** What is left is the reserve: a
+small pool of free slots kept back so that most serving arrivals never have to
+evict anything.
+
+**Most preemptions come from scale-down, not from serving.** 1077 of 1383
+evictions happened because the autoscaler drained a host, and only 306 because a
+serving request needed a slot. The reserve is doing its job: serving rarely has
+to take a slot back. Drains are unavoidable by design, since opportunistic work
+never keeps a host alive.
+
+**Checkpoints keep the waste small.** Each eviction throws away at most 250 ms
+of work, which across 1383 evictions came to 3.2% of harvested slot time.
+
+**Quotas bind.** ads-experiments peaked at exactly its quota of 60 slots while
+the other two teams took more, so one team's backlog cannot take the whole
+fleet.
+
+As with section 1, timings are compressed so the run takes half a minute.
+Eviction is modelled as instant and checkpoint cost is not modelled; decision
+0008 covers what each would change.
+
 ## Reproducing
 
 ```sh
 make test        # sections 1, 5, 6
+make compare     # section 8, writes the timelines and the chart
 make demo        # sections 2, 4
 make guest       # section 3 artifacts
 ```

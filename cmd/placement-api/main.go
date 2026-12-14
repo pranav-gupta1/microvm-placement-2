@@ -206,7 +206,7 @@ func (e *signalExporter) step(now time.Time) {
 	decision := e.scaler.Decide(autoscale.Sample{
 		At:          now,
 		ArrivalRate: rate,
-		InflightVMs: fleet.InflightVMs,
+		InflightVMs: fleet.ServingVMs,
 	})
 
 	e.metrics.DesiredVMhostReplicas.Set(float64(decision.Replicas))

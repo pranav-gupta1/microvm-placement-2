@@ -54,6 +54,29 @@ func (s *Scheduler) checkInvariants(t *testing.T) {
 			t.Fatalf("microVM %s is assigned to unknown host %s", vm, id)
 		}
 	}
+
+	oppTotal := 0
+	for id, h := range s.hosts {
+		if len(h.opp) > h.used {
+			t.Fatalf("host %s has %d opportunistic VMs but only %d used slots", id, len(h.opp), h.used)
+		}
+		oppTotal += len(h.opp)
+		for vm := range h.opp {
+			if s.assigned[vm] != id {
+				t.Fatalf("opportunistic VM %s listed on %s but assigned to %q", vm, id, s.assigned[vm])
+			}
+			if _, ok := s.oppVMs[vm]; !ok {
+				t.Fatalf("opportunistic VM %s on %s missing from the global set", vm, id)
+			}
+		}
+		want := h.state == HostReady && len(h.opp) > 0
+		if got := s.oppHosts.contains(id); got != want {
+			t.Fatalf("host %s (state=%s opp=%d) in oppHosts = %v, want %v", id, h.state, len(h.opp), got, want)
+		}
+	}
+	if oppTotal != len(s.oppVMs) {
+		t.Fatalf("%d opportunistic VMs across hosts but %d in the global set", oppTotal, len(s.oppVMs))
+	}
 }
 
 // readyFleet builds n ready hosts of the given capacity, named

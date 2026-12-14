@@ -91,6 +91,10 @@ func (f *fleet) markReady(id scheduler.HostID) {
 }
 
 // drainHosts marks n pods for shutdown, emptiest first.
+//
+// "Emptiest" counts serving microVMs only. Opportunistic work never keeps a
+// host alive: it is evicted the moment the host starts draining, so a host
+// full of batch jobs is exactly as cheap to give back as an idle one.
 func (f *fleet) drainHosts(live []scheduler.HostSnapshot, n int) {
 	ready := make([]scheduler.HostSnapshot, 0, len(live))
 	for _, h := range live {
@@ -99,8 +103,8 @@ func (f *fleet) drainHosts(live []scheduler.HostSnapshot, n int) {
 		}
 	}
 	sort.Slice(ready, func(i, j int) bool {
-		if ready[i].Used != ready[j].Used {
-			return ready[i].Used < ready[j].Used
+		if ready[i].ServingUsed() != ready[j].ServingUsed() {
+			return ready[i].ServingUsed() < ready[j].ServingUsed()
 		}
 		return ready[i].ID < ready[j].ID
 	})
@@ -110,6 +114,7 @@ func (f *fleet) drainHosts(live []scheduler.HostSnapshot, n int) {
 		if err := f.sched.SetHostState(id, scheduler.HostDraining); err != nil {
 			continue
 		}
+		_, _ = f.sched.EvictOpportunistic(id)
 		f.mu.Lock()
 		f.draining[id] = struct{}{}
 		f.mu.Unlock()
