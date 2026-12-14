@@ -155,6 +155,14 @@ Requires Go 1.25+, Docker, kind, kubectl and helm. On Apple Silicon they must be
 `arm64` builds; Intel Homebrew under Rosetta will emulate an x86 VM and
 Kubernetes will fail its own health timeouts.
 
+The fastest way to see the headline result, with nothing but Go installed:
+
+```sh
+go test -race -count=1 -v -run TestFullDoubleRampAtPeakRPS ./internal/sim/
+```
+
+Everything else:
+
 ```sh
 make test          # unit tests with the race detector
 make demo          # kind cluster, Karpenter, the app, and the full 1000 rps run

@@ -232,8 +232,19 @@ func BenchmarkProcessNext(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		if _, ok := p.Next(); ok {
+			continue
+		}
+		// A fast machine draws more than one envelope's worth of arrivals
+		// (about 7.2 million here), so start a fresh process off the clock
+		// rather than failing the run.
+		b.StopTimer()
+		if p, err = NewProcess(env, uint64(i)+2); err != nil {
+			b.Fatalf("NewProcess() error = %v", err)
+		}
+		b.StartTimer()
 		if _, ok := p.Next(); !ok {
-			b.Fatal("envelope exhausted during benchmark")
+			b.Fatal("fresh envelope produced no arrivals")
 		}
 	}
 }
